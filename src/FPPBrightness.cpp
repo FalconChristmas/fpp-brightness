@@ -5,6 +5,9 @@
 #include <string>
 #include <algorithm>
 #include <cstring>
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
 
 #include <unistd.h>
 #include <termios.h>
@@ -23,6 +26,26 @@
 #include "channeloutput/ChannelOutputSetup.h"
 #include "fppversion_defines.h"
 #include "commands/Commands.h"
+
+// Values arrive from MQTT payloads, MultiSync plugin data, the /Brightness API
+// path and command arguments, so anything can show up (a Home Assistant light
+// publishes "ON"/"OFF").  std::stoi throws on those, and nothing above the MQTT
+// and MultiSync callbacks catches on older FPP builds, so a bad value aborted
+// fppd.  Same parse as stoi (leading whitespace, trailing junk ignored), but
+// a value with no number in it is reported instead of thrown.
+static bool parseInt(const std::string &s, int &out)
+{
+    const char *str = s.c_str();
+    char *end = nullptr;
+    errno = 0;
+    long v = std::strtol(str, &end, 10);
+    if (end == str || errno == ERANGE || v < INT_MIN || v > INT_MAX)
+    {
+        return false;
+    }
+    out = (int)v;
+    return true;
+}
 
 class FPPBrightnessPlugin : public FPPPlugins::Plugin, public FPPPlugins::ChannelDataPlugin, public FPPPlugins::APIProviderPlugin
 {
@@ -90,9 +113,9 @@ public:
         virtual std::unique_ptr<Command::Result> run(const std::vector<std::string> &args) override
         {
             int adjust = 0;
-            if (args.size() >= 1)
+            if (args.size() >= 1 && !parseInt(args[0], adjust))
             {
-                adjust = std::stoi(args[0]);
+                return std::make_unique<Command::ErrorResult>("Brightness adjustment is not a number");
             }
             if (plugin->brightness + adjust > 200)
             {
@@ -121,13 +144,13 @@ public:
         {
             int newBrightness = 100;
             int duration = 60;
-            if (args.size() >= 1)
+            if (args.size() >= 1 && !parseInt(args[0], newBrightness))
             {
-                newBrightness = std::stoi(args[0]);
+                return std::make_unique<Command::ErrorResult>("Brightness is not a number");
             }
-            if (args.size() >= 2)
+            if (args.size() >= 2 && !parseInt(args[1], duration))
             {
-                duration = std::stoi(args[1]);
+                return std::make_unique<Command::ErrorResult>("Fade duration is not a number");
             }
             if (newBrightness > 200)
             {
@@ -247,9 +270,9 @@ public:
         if (p1 == "FadeUp")
         {
             std::string p2 = vals[1];
-            if (p2 != "")
+            int len = 0;
+            if (p2 != "" && parseInt(p2, len))
             {
-                int len = std::stoi(p2);
                 endFadeTime = lastms + len;
                 startFadeBrightness = brightness;
                 endFadeBrightness = 100;
@@ -264,10 +287,9 @@ public:
         else if (p1 == "FadeDown")
         {
             std::string p2 = vals[1];
-            if (p2 != "")
+            int len = 0;
+            if (p2 != "" && parseInt(p2, len))
             {
-                int len = std::stoi(p2);
-
                 endFadeTime = lastms + len;
                 startFadeBrightness = brightness;
                 endFadeBrightness = 0;
@@ -281,7 +303,12 @@ public:
         }
         else if (p1 != "")
         {
-            int i = std::stoi(p1);
+            int i = 0;
+            if (!parseInt(p1, i))
+            {
+                LogWarn(VB_PLUGIN, "Brightness: ignoring '%s', not a brightness value\n", p1.c_str());
+                return;
+            }
             setBrightness(i);
             startFadeTime = -1;
         }
