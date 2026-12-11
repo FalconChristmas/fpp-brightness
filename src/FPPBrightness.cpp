@@ -486,7 +486,7 @@ public:
                         {
                             uint32_t start = st - 1;
                             int end = std::atoi(ep.c_str()) - 1;
-                            if (end > 0 && end > start)
+                            if (end >= 0 && end >= start)
                             {
                                 excludes.emplace_back(start, end);
                             }
