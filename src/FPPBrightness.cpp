@@ -374,7 +374,7 @@ public:
             {
                 float f = 1.0 * (lastms - startFadeTime) / (endFadeTime - startFadeTime);
                 int newb = (int)(f * (endFadeBrightness - startFadeBrightness)) + startFadeBrightness;
-                setBrightness(newb, false);
+                setBrightness(newb, false, true);
             }
         }
         calcRanges();
@@ -519,7 +519,8 @@ public:
         }
     }
 
-    void setBrightness(int i, bool sendSync = true)
+    // A fade step is not saved; the value the fade ends on is.
+    void setBrightness(int i, bool sendSync = true, bool fadeStep = false)
     {
         if (i > 200)
         {
@@ -530,6 +531,7 @@ public:
             i = 0;
         }
         bool changed = false;
+        bool save = false;
         {
             std::lock_guard<std::recursive_mutex> l(stateLock);
             changed = brightness != i;
@@ -538,8 +540,13 @@ public:
                 brightness = i;
                 fillMap(i);
             }
+            if (!fadeStep && brightness != savedBrightness)
+            {
+                savedBrightness = brightness;
+                save = true;
+            }
         }
-        if (changed)
+        if (save)
         {
             Json::Value val;
             val["brightness"] = i;
@@ -616,6 +623,7 @@ public:
     int endFadeBrightness = 0;
 
     int brightness = -1;
+    int savedBrightness = -1;
     long long lastms = 0;
     uint8_t map[256];
     std::vector<Command *> myCommands;
