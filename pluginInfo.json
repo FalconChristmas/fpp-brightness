@@ -67,6 +67,6 @@
         "remoteAccess": "none",
         "systemChanges": [],
         "closedCode": false,
-        "other": "The last brightness (config/plugin.fpp-brightness.json) and the exclude-ranges setting (config/plugin.fpp-brightness) are kept under /home/fpp/media and are not removed when the plugin is uninstalled. Brightness can also be changed by anything on your network that can send FPP MultiSync packets, and over MQTT if you have set FPP up with a broker; these use FPP's own connections and need no extra login."
+        "other": "The last brightness (config/plugin.fpp-brightness.json) and the exclude-ranges and excluded-models settings (config/plugin.fpp-brightness) are kept under /home/fpp/media and are not removed when the plugin is uninstalled. Brightness can also be changed by anything on your network that can send FPP MultiSync packets, and over MQTT if you have set FPP up with a broker; these use FPP's own connections and need no extra login."
     }
 }

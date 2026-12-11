@@ -14,6 +14,7 @@
 #include <chrono>
 #include <thread>
 #include <cmath>
+#include <cctype>
 #include <mutex>
 
 #include "fpphttp.h"
@@ -27,6 +28,8 @@
 #include "channeloutput/ChannelOutputSetup.h"
 #include "fppversion_defines.h"
 #include "commands/Commands.h"
+#include "Sequence.h"
+#include "Warnings.h"
 
 // Values arrive from MQTT payloads, MultiSync plugin data, the /Brightness API
 // path and command arguments, so anything can show up (a Home Assistant light
@@ -71,6 +74,8 @@ public:
         }
         setBrightness(startBrightness, false);
         excludeRangesSetting = settings["BrightnessExcludeRanges"];
+        excludeModelsSetting = settings["BrightnessExcludeModels"];
+        resolveExcludedModels();
         registerCommand();
     }
     virtual ~FPPBrightnessPlugin() {}
@@ -201,6 +206,7 @@ public:
     virtual std::function<bool()> shutdown() override
     {
         removeOwnedCommands();
+        setModelWarnings({});
         return nullptr;
     }
 
@@ -328,6 +334,7 @@ public:
         // unregisterPluginApi() does not return until no request is inside the
         // handler and the handler itself has been destroyed.
         FPPPlugins::unregisterPluginApi("/Brightness");
+        FPPPlugins::unregisterPluginApi("/BrightnessExcludes");
         Events::RemoveCallback("/Brightness");
     }
     void registerApis() override
@@ -343,6 +350,21 @@ public:
                 handleBrightnessRequest(req, std::move(callback));
             },
             {drogon::Get}, true);
+
+        // Its own root, not /Brightness/excludes: everything under /Brightness
+        // is read as a brightness value.
+        FPPPlugins::registerPluginApi(
+            "/BrightnessExcludes",
+            [this](const HttpRequestPtr &req, HttpCallback &&callback)
+            {
+                std::string body;
+                {
+                    std::lock_guard<std::recursive_mutex> l(stateLock);
+                    body = excludeInfoJson;
+                }
+                callback(makeStringResponse(body, 200, "application/json"));
+            },
+            {drogon::Get}, false);
 
         std::function<void(const std::string &topic, const std::string &payload)> f = [this](const std::string &topic, const std::string &payload)
         {
@@ -472,7 +494,7 @@ public:
         if (ranges.empty() || outputRanges != rangesSource)
         {
             ranges.clear();
-            std::vector<std::pair<uint32_t, uint32_t>> excludes;
+            std::vector<std::pair<uint32_t, uint32_t>> excludes = modelExcludes;
 
             std::string ex = excludeRangesSetting;
             if (ex != "")
@@ -505,6 +527,9 @@ public:
                         }
                     }
                 }
+            }
+            if (!excludes.empty())
+            {
                 std::vector<std::pair<uint32_t, uint32_t>> srcRanges;
                 for (auto &rng : *outputRanges)
                 {
@@ -522,6 +547,260 @@ public:
             }
             rangesSource = outputRanges;
         }
+    }
+
+    // Model names and wildcard patterns from BrightnessExcludeModels, turned
+    // into channel ranges from model-overlays.json. fppd itself only loads
+    // that file at startup, and FPP Connect restarts fppd after uploading
+    // models, so the file is read here at startup and when the setting
+    // changes. Other ways of replacing the file (the Pixel Overlay Models
+    // page, backup restore, xLights automation) leave fppd on the old models
+    // until the next restart; this plugin also stays on them unless the
+    // setting is saved in the meantime, when it reads the new file.
+    void resolveExcludedModels()
+    {
+        std::string spec;
+        {
+            std::lock_guard<std::recursive_mutex> l(stateLock);
+            spec = excludeModelsSetting;
+        }
+
+        std::vector<std::string> entries;
+        for (auto &e : split(spec, ','))
+        {
+            std::string t = trimSpaces(e);
+            if (!t.empty())
+                entries.push_back(t);
+        }
+
+        struct ModelDef
+        {
+            std::string name;
+            int start;
+            int count;
+        };
+        std::vector<ModelDef> models;
+        bool modelsRead = false;
+        bool modelsFileExists = false;
+        if (!entries.empty())
+        {
+            Json::Value root;
+            std::string file = FPP_DIR_CONFIG("/model-overlays.json");
+            modelsFileExists = FileExists(file);
+            if (modelsFileExists && LoadJsonFromFile(file, root) && root.isObject() && root["models"].isArray())
+            {
+                modelsRead = true;
+                for (const auto &m : root["models"])
+                {
+                    if (!m.isObject() || !m["Name"].isString())
+                        continue;
+                    // FB and Sub models have no single channel span of their own.
+                    if (m.isMember("Type") && (!m["Type"].isString() || m["Type"].asString() != "Channel"))
+                        continue;
+                    int start = 0;
+                    int count = 0;
+                    if (!jsonInt(m["StartChannel"], start) || !jsonInt(m["ChannelCount"], count))
+                        continue;
+                    if (start < 1 || count < 1 || start > FPPD_MAX_CHANNELS)
+                        continue;
+                    count = std::min(count, FPPD_MAX_CHANNELS - start + 1);
+                    std::string modelName = m["Name"].asString();
+                    // fppd turns '/' into '_' (PixelOverlayModel::normalizedName).
+                    std::replace(modelName.begin(), modelName.end(), '/', '_');
+                    models.push_back({trimSpaces(modelName), start, count});
+                }
+            }
+        }
+
+        std::vector<std::pair<uint32_t, uint32_t>> newExcludes;
+        std::vector<std::string> warnings;
+        Json::Value info(Json::objectValue);
+        info["setting"] = spec;
+        info["entries"] = Json::Value(Json::arrayValue);
+        if (!entries.empty() && !modelsRead)
+        {
+            warnings.push_back(modelsFileExists
+                                   ? "Brightness: the Pixel Overlay Models file could not be read, so excluded models are still being adjusted. Upload Models from xLights FPP Connect again."
+                                   : "Brightness: this FPP has no Pixel Overlay Models, so excluded models are still being adjusted. Upload Models from xLights FPP Connect.");
+        }
+        for (auto &entry : entries)
+        {
+            Json::Value je;
+            je["entry"] = entry;
+            je["models"] = Json::Value(Json::arrayValue);
+            // An entry that is a model's name (a ticked box) means that model,
+            // even when the name itself contains * or ?.
+            bool exactName = false;
+            for (auto &m : models)
+            {
+                if (sameName(entry, m.name))
+                {
+                    exactName = true;
+                    break;
+                }
+            }
+            for (auto &m : models)
+            {
+                if (exactName ? sameName(entry, m.name) : wildcardMatch(entry, m.name))
+                {
+                    newExcludes.emplace_back((uint32_t)(m.start - 1), (uint32_t)((int64_t)m.start + m.count - 2));
+                    Json::Value jm;
+                    jm["name"] = m.name;
+                    jm["startChannel"] = m.start;
+                    jm["channelCount"] = m.count;
+                    je["models"].append(jm);
+                    LogInfo(VB_PLUGIN, "Brightness: excluding model %s (channels %d-%d) for '%s'\n",
+                            m.name.c_str(), m.start, m.start + m.count - 1, entry.c_str());
+                }
+            }
+            // A wildcard is allowed to match nothing yet (it is there for
+            // models added later); the status table shows it. A plain name
+            // that matches nothing is a typo or a renamed model.
+            bool isPattern = entry.find_first_of("*?") != std::string::npos;
+            if (modelsRead && je["models"].empty() && !isPattern)
+            {
+                warnings.push_back("Brightness: no Pixel Overlay Model is named '" + bannerText(entry) + "' (groups and submodels are not matched), so it is still being adjusted");
+            }
+            info["entries"].append(je);
+        }
+        info["modelsFound"] = modelsRead;
+        info["warnings"] = Json::Value(Json::arrayValue);
+        for (auto &w : warnings)
+        {
+            LogWarn(VB_PLUGIN, "%s\n", w.c_str());
+            info["warnings"].append(w);
+        }
+
+        setModelWarnings(warnings);
+
+        std::string infoJson = SaveJsonToString(info);
+        std::lock_guard<std::recursive_mutex> l(stateLock);
+        modelExcludes = newExcludes;
+        excludeInfoJson = infoJson;
+        ranges.clear();
+    }
+
+    // Each banner is retracted with the exact text it was raised with: here
+    // when the setting is resolved again, and from shutdown() on unload. A
+    // restart clears them anyway and resolves again. If the models change
+    // without a restart (only the restart flag is set) a banner stays until
+    // that restart (or the setting is saved again), on purpose.
+    void setModelWarnings(const std::vector<std::string> &warnings)
+    {
+        for (auto &w : modelWarnings)
+        {
+            if (std::find(warnings.begin(), warnings.end(), w) == warnings.end())
+                WarningHolder::RemoveWarning(w);
+        }
+        for (auto &w : warnings)
+        {
+            if (std::find(modelWarnings.begin(), modelWarnings.end(), w) == modelWarnings.end())
+                WarningHolder::AddWarning(w);
+        }
+        modelWarnings = warnings;
+    }
+
+    // The way fppd reads these fields (PixelOverlayModel::configInt): a
+    // number, or a number in a string. Anything else, or a value outside int,
+    // is refused rather than letting jsoncpp throw.
+    static bool jsonInt(const Json::Value &v, int &out)
+    {
+        if (v.isNumeric() && !v.isBool())
+        {
+            double d = v.asDouble();
+            if (d < INT_MIN || d > INT_MAX)
+                return false;
+            out = (int)d;
+            return true;
+        }
+        if (v.isString())
+        {
+            std::string str = v.asString();
+            char *end = nullptr;
+            errno = 0;
+            long l = std::strtol(str.c_str(), &end, 10);
+            if (str.empty() || errno || *end != '\0' || l < INT_MIN || l > INT_MAX)
+                return false;
+            out = (int)l;
+            return true;
+        }
+        return false;
+    }
+
+    // FPP 10.0-10.2 put banner text into the page as HTML, so leave out the
+    // characters that could become markup there. The status table on the
+    // plugin page shows the entry as typed.
+    static std::string bannerText(std::string s)
+    {
+        s.erase(std::remove_if(s.begin(), s.end(), [](char c)
+                               { return c == '<' || c == '>' || c == '&'; }),
+                s.end());
+        return s;
+    }
+
+    static std::string trimSpaces(const std::string &s)
+    {
+        size_t b = s.find_first_not_of(" \t\r\n");
+        if (b == std::string::npos)
+            return "";
+        size_t e = s.find_last_not_of(" \t\r\n");
+        return s.substr(b, e - b + 1);
+    }
+
+    // xLights uploads model names with spaces turned into '_' and fppd turns
+    // '/' into '_', so all three count as the same character, as do upper and
+    // lower case.
+    static bool sameNameChar(char a, char b)
+    {
+        if (a == ' ' || a == '/')
+            a = '_';
+        if (b == ' ' || b == '/')
+            b = '_';
+        return std::tolower((unsigned char)a) == std::tolower((unsigned char)b);
+    }
+
+    static bool sameName(const std::string &a, const std::string &b)
+    {
+        if (a.size() != b.size())
+            return false;
+        for (size_t i = 0; i < a.size(); i++)
+        {
+            if (!sameNameChar(a[i], b[i]))
+                return false;
+        }
+        return true;
+    }
+
+    // '*' matches any run of characters and '?' any one. Nothing else is
+    // special, so names with [ ] match literally.
+    static bool wildcardMatch(const std::string &pattern, const std::string &text)
+    {
+        size_t p = 0, t = 0, starP = std::string::npos, starT = 0;
+        while (t < text.size())
+        {
+            if (p < pattern.size() && pattern[p] == '*')
+            {
+                starP = p++;
+                starT = t;
+            }
+            else if (p < pattern.size() && (pattern[p] == '?' || sameNameChar(pattern[p], text[t])))
+            {
+                p++;
+                t++;
+            }
+            else if (starP != std::string::npos)
+            {
+                p = starP + 1;
+                t = ++starT;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        while (p < pattern.size() && pattern[p] == '*')
+            p++;
+        return p == pattern.size();
     }
 
     // A fade step is not saved; the value the fade ends on is.
@@ -600,6 +879,15 @@ public:
             excludeRangesSetting = value;
             ranges.clear();
         }
+        else if (key == "BrightnessExcludeModels")
+        {
+            LogInfo(VB_PLUGIN, "Brightness: excluded models changed, recalculating\n");
+            {
+                std::lock_guard<std::recursive_mutex> l(stateLock);
+                excludeModelsSetting = value;
+            }
+            resolveExcludedModels();
+        }
     }
 
     void resetFade()
@@ -640,6 +928,11 @@ public:
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
     std::shared_ptr<const std::vector<std::pair<uint32_t, uint32_t>>> rangesSource;
     std::string excludeRangesSetting;
+    std::string excludeModelsSetting;
+    std::vector<std::pair<uint32_t, uint32_t>> modelExcludes;
+    std::string excludeInfoJson = "{}";
+    // Only touched from the constructor, settingChanged() and shutdown().
+    std::vector<std::string> modelWarnings;
 };
 
 // Safe to dlclose() on unload: no threads, no timers, no CurlManager requests,

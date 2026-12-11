@@ -85,6 +85,45 @@
                     }
                 }
             }
+        },
+        "/BrightnessExcludes": {
+            "get": {
+                "summary": "Show which models are excluded",
+                "description": "Reports how the Excluded Models setting was resolved against this FPP's Pixel Overlay Models: each entry with the models it matched and their channels, and any warnings. Resolved when fppd starts and when the setting changes.",
+                "responses": {
+                    "200": {
+                        "description": "How the excluded models were resolved",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object"
+                                },
+                                "example": {
+                                    "setting": "MH_Left,MovingHead*",
+                                    "modelsFound": true,
+                                    "entries": [
+                                        {
+                                            "entry": "MH_Left",
+                                            "models": [
+                                                {
+                                                    "name": "MH_Left",
+                                                    "startChannel": 12001,
+                                                    "channelCount": 16
+                                                }
+                                            ]
+                                        },
+                                        {
+                                            "entry": "MovingHead*",
+                                            "models": []
+                                        }
+                                    ],
+                                    "warnings": []
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
