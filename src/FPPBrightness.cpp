@@ -14,6 +14,7 @@
 #include <chrono>
 #include <thread>
 #include <cmath>
+#include <mutex>
 
 #include "fpphttp.h"
 #include "common.h"
@@ -69,6 +70,7 @@ public:
             }
         }
         setBrightness(startBrightness, false);
+        excludeRangesSetting = settings["BrightnessExcludeRanges"];
         registerCommand();
     }
     virtual ~FPPBrightnessPlugin() {}
@@ -273,10 +275,13 @@ public:
             int len = 0;
             if (p2 != "" && parseInt(p2, len))
             {
-                endFadeTime = lastms + len;
-                startFadeBrightness = brightness;
-                endFadeBrightness = 100;
-                startFadeTime = lastms;
+                {
+                    std::lock_guard<std::recursive_mutex> l(stateLock);
+                    endFadeTime = lastms + len;
+                    startFadeBrightness = brightness;
+                    endFadeBrightness = 100;
+                    startFadeTime = lastms;
+                }
 
                 std::string data = p1 + "/" + p2;
                 int dlen = data.size() + 1;
@@ -290,10 +295,13 @@ public:
             int len = 0;
             if (p2 != "" && parseInt(p2, len))
             {
-                endFadeTime = lastms + len;
-                startFadeBrightness = brightness;
-                endFadeBrightness = 0;
-                startFadeTime = lastms;
+                {
+                    std::lock_guard<std::recursive_mutex> l(stateLock);
+                    endFadeTime = lastms + len;
+                    startFadeBrightness = brightness;
+                    endFadeBrightness = 0;
+                    startFadeTime = lastms;
+                }
 
                 std::string data = p1 + "/" + p2;
                 int dlen = data.size() + 1;
@@ -309,8 +317,8 @@ public:
                 LogWarn(VB_PLUGIN, "Brightness: ignoring '%s', not a brightness value\n", p1.c_str());
                 return;
             }
+            resetFade();
             setBrightness(i);
-            startFadeTime = -1;
         }
     }
     void unregisterApis() override
@@ -345,6 +353,12 @@ public:
 
     virtual void modifyChannelData(int ms, uint8_t *seqData) override
     {
+        // Held for the whole frame: the brightness map, the fade and the
+        // ranges are all changed from other threads (commands, HTTP, MQTT,
+        // MultiSync, settings). Recursive because the fade below calls
+        // setBrightness(), which takes it too.
+        std::lock_guard<std::recursive_mutex> l(stateLock);
+
         // We need real time, not sequence time in case a sequence is not
         // running, so use GetTimeMS here instead of passed-in ms.
         lastms = GetTimeMS();
@@ -449,13 +463,14 @@ public:
         return result;
     }
 
+    // Called with stateLock held.
     void calcRanges()
     {
         if (ranges.empty())
         {
             std::vector<std::pair<uint32_t, uint32_t>> excludes;
 
-            std::string ex = settings["BrightnessExcludeRanges"];
+            std::string ex = excludeRangesSetting;
             if (ex != "")
             {
                 std::vector<std::string> exranges = split(ex, ',');
@@ -514,9 +529,34 @@ public:
         {
             i = 0;
         }
-        if (brightness != i)
+        bool changed = false;
         {
-            brightness = i;
+            std::lock_guard<std::recursive_mutex> l(stateLock);
+            changed = brightness != i;
+            if (changed)
+            {
+                brightness = i;
+                fillMap(i);
+            }
+        }
+        if (changed)
+        {
+            Json::Value val;
+            val["brightness"] = i;
+            SaveJsonToFile(val, configLocation);
+        }
+        if (sendSync && multiSync->isMultiSyncEnabled())
+        {
+            std::string s = std::to_string(i);
+            int len = s.size() + 1;
+            multiSync->SendPluginData(name, (uint8_t *)s.c_str(), len);
+        }
+    }
+
+    // Called with stateLock held.
+    void fillMap(int i)
+    {
+        {
             for (int x = 0; x < 256; x++)
             {
                 float b = x * (float)i;
@@ -532,15 +572,6 @@ public:
                 }
                 map[x] = newb;
             }
-            Json::Value val;
-            val["brightness"] = i;
-            SaveJsonToFile(val, configLocation);
-        }
-        if (sendSync && multiSync->isMultiSyncEnabled())
-        {
-            std::string s = std::to_string(i);
-            int len = s.size() + 1;
-            multiSync->SendPluginData(name, (uint8_t *)s.c_str(), len);
         }
     }
 
@@ -553,17 +584,21 @@ public:
         if (key == "BrightnessExcludeRanges")
         {
             LogInfo(VB_PLUGIN, "Brightness: exclude ranges changed, recalculating\n");
+            std::lock_guard<std::recursive_mutex> l(stateLock);
+            excludeRangesSetting = value;
             ranges.clear();
         }
     }
 
     void resetFade()
     {
+        std::lock_guard<std::recursive_mutex> l(stateLock);
         startFadeTime = -1;
     }
 
     void fade(int newBrightness, int duration = 60)
     {
+        std::lock_guard<std::recursive_mutex> l(stateLock);
         startFadeBrightness = brightness;
         endFadeBrightness = newBrightness;
         startFadeTime = lastms;
@@ -585,7 +620,12 @@ public:
     uint8_t map[256];
     std::vector<Command *> myCommands;
 
+    // The output thread reads these every frame; settingChanged() comes in
+    // on the main loop. stateLock guards everything below, and the
+    // brightness, fade and map members above.
+    std::recursive_mutex stateLock;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
+    std::string excludeRangesSetting;
 };
 
 // Safe to dlclose() on unload: no threads, no timers, no CurlManager requests,
