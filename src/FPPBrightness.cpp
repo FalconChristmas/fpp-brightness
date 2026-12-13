@@ -10,6 +10,9 @@
 #include <cstdlib>
 
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <chrono>
 #include <thread>
@@ -73,7 +76,7 @@ public:
             }
         }
         setBrightness(startBrightness, false);
-        excludeRangesSetting = settings["BrightnessExcludeRanges"];
+        setRangeExcludes(settings["BrightnessExcludeRanges"]);
         excludeModelsSetting = settings["BrightnessExcludeModels"];
         resolveExcludedModels();
         registerCommand();
@@ -174,11 +177,60 @@ public:
         FPPBrightnessPlugin *plugin;
     };
 
+    // The exclude commands change the channel ranges (not the excluded
+    // models) and save them to BrightnessExcludeRanges, the same setting the
+    // plugin page edits, so a change survives an fppd restart.
+    enum class ExcludeOp
+    {
+        Set,
+        Add,
+        Remove
+    };
+    class ExcludeRangesCommand : public Command
+    {
+    public:
+        ExcludeRangesCommand(FPPBrightnessPlugin *p, const std::string &n, const std::string &descript, ExcludeOp o)
+            : Command(n, descript), plugin(p), op(o)
+        {
+            // Optional so Set can be sent blank to clear every exclusion.
+            args.push_back(CommandArg("ranges", "string", "Channels (e.g. 1-512,1000)", op == ExcludeOp::Set).setDefaultValue(""));
+        }
+
+        virtual std::unique_ptr<Command::Result> run(const std::vector<std::string> &args) override
+        {
+            std::vector<std::pair<uint32_t, uint32_t>> parsed;
+            std::string arg = args.empty() ? "" : args[0];
+            std::string bad;
+            if (!parseRanges(arg, parsed, bad))
+            {
+                return std::make_unique<Command::ErrorResult>("Invalid channel range: " + bad);
+            }
+            if (parsed.empty() && op != ExcludeOp::Set)
+            {
+                return std::make_unique<Command::ErrorResult>("No channels given");
+            }
+            std::string result;
+            if (!plugin->changeExcludes(op, parsed, result))
+            {
+                return std::make_unique<Command::ErrorResult>(result);
+            }
+            return std::make_unique<Command::Result>("Brightness exclude ranges: " + result);
+        }
+        FPPBrightnessPlugin *plugin;
+        ExcludeOp op;
+    };
+
     void registerCommand()
     {
         addOwnedCommand(new SetBrightnessCommand(this));
         addOwnedCommand(new AdjustBrightnessCommand(this));
         addOwnedCommand(new FadeBrightnessCommand(this));
+        addOwnedCommand(new ExcludeRangesCommand(this, "Brightness Exclude Set",
+                                                 "Replace the channels brightness leaves alone. Blank clears the list.", ExcludeOp::Set));
+        addOwnedCommand(new ExcludeRangesCommand(this, "Brightness Exclude Add",
+                                                 "Stop applying brightness to these channels.", ExcludeOp::Add));
+        addOwnedCommand(new ExcludeRangesCommand(this, "Brightness Exclude Remove",
+                                                 "Apply brightness to these channels again.", ExcludeOp::Remove));
     }
 
     // These Command subclasses are declared here, so their vtables live in this
@@ -485,50 +537,239 @@ public:
         return result;
     }
 
+    // Parses "1-100, 250, 300-400" (1-based, inclusive) into 0-based
+    // inclusive pairs. A piece that is not a channel or a low-high range is
+    // skipped; the first one is returned in 'bad' and the result is false.
+    static bool parseRanges(const std::string &str, std::vector<std::pair<uint32_t, uint32_t>> &out, std::string &bad)
+    {
+        out.clear();
+        bad.clear();
+        bool ok = true;
+        for (auto r : split(str, ','))
+        {
+            r.erase(std::remove_if(r.begin(), r.end(), ::isspace), r.end());
+            if (r.empty())
+            {
+                continue;
+            }
+            size_t idx = r.find('-');
+            std::string fp = idx == std::string::npos ? r : r.substr(0, idx);
+            std::string ep = idx == std::string::npos ? r : r.substr(idx + 1);
+            unsigned long long st = 0;
+            unsigned long long en = 0;
+            bool valid = !fp.empty() && !ep.empty() &&
+                         fp.size() <= 10 && ep.size() <= 10 &&
+                         fp.find_first_not_of("0123456789") == std::string::npos &&
+                         ep.find_first_not_of("0123456789") == std::string::npos;
+            if (valid)
+            {
+                st = std::strtoull(fp.c_str(), nullptr, 10);
+                en = std::strtoull(ep.c_str(), nullptr, 10);
+                valid = st != 0 && en >= st && en <= UINT32_MAX;
+            }
+            if (!valid)
+            {
+                if (ok)
+                {
+                    bad = r;
+                }
+                ok = false;
+                continue;
+            }
+            out.emplace_back((uint32_t)(st - 1), (uint32_t)(en - 1));
+        }
+        return ok;
+    }
+
+    // Sorts and joins overlapping or touching ranges so Add can be repeated
+    // without the list growing.
+    static std::vector<std::pair<uint32_t, uint32_t>> mergeRanges(std::vector<std::pair<uint32_t, uint32_t>> r)
+    {
+        std::sort(r.begin(), r.end());
+        std::vector<std::pair<uint32_t, uint32_t>> result;
+        for (auto &a : r)
+        {
+            if (!result.empty() && (uint64_t)a.first <= (uint64_t)result.back().second + 1)
+            {
+                result.back().second = std::max(result.back().second, a.second);
+            }
+            else
+            {
+                result.push_back(a);
+            }
+        }
+        return result;
+    }
+
+    // The setting's own format, 1-based; empty for no ranges.
+    static std::string formatRanges(const std::vector<std::pair<uint32_t, uint32_t>> &r)
+    {
+        std::string s;
+        for (auto &a : r)
+        {
+            if (!s.empty())
+            {
+                s += ",";
+            }
+            s += std::to_string((uint64_t)a.first + 1);
+            if (a.second != a.first)
+            {
+                s += "-" + std::to_string((uint64_t)a.second + 1);
+            }
+        }
+        return s;
+    }
+
+    // From the plugin page's setting, at startup and when the file changes
+    // (which includes after an exclude command has saved it).
+    void setRangeExcludes(const std::string &value)
+    {
+        std::vector<std::pair<uint32_t, uint32_t>> parsed;
+        std::string bad;
+        if (!parseRanges(value, parsed, bad))
+        {
+            // Keep the pieces that did parse rather than dropping the setting.
+            LogWarn(VB_PLUGIN, "Brightness: ignoring invalid exclude range '%s'\n", bad.c_str());
+        }
+        std::lock_guard<std::recursive_mutex> l(stateLock);
+        rangeExcludes = mergeRanges(parsed);
+        rangesValid = false;
+    }
+
+    // Applies the change right away, then saves it. saveLock is held across
+    // both so two commands cannot save out of order, but stateLock is dropped
+    // before the file write so output frames never wait on the SD card.
+    bool changeExcludes(ExcludeOp op, const std::vector<std::pair<uint32_t, uint32_t>> &r, std::string &result)
+    {
+        std::lock_guard<std::mutex> saveGuard(saveLock);
+        std::string value;
+        {
+            std::lock_guard<std::recursive_mutex> l(stateLock);
+            switch (op)
+            {
+            case ExcludeOp::Set:
+                rangeExcludes = mergeRanges(r);
+                break;
+            case ExcludeOp::Add:
+                rangeExcludes.insert(rangeExcludes.end(), r.begin(), r.end());
+                rangeExcludes = mergeRanges(rangeExcludes);
+                break;
+            case ExcludeOp::Remove:
+                rangeExcludes = subtractRanges(rangeExcludes, r);
+                break;
+            }
+            rangesValid = false;
+            value = formatRanges(rangeExcludes);
+        }
+        result = value.empty() ? "(none)" : value;
+        LogInfo(VB_PLUGIN, "Brightness: exclude ranges now %s\n", result.c_str());
+        // FPP's file monitor sees the write and calls settingChanged(), which
+        // reloads the same list from the file.
+        if (!saveSetting("BrightnessExcludeRanges", value))
+        {
+            result = "Exclude ranges set to " + result + " but could not be saved; they will be lost when fppd restarts";
+            return false;
+        }
+        return true;
+    }
+
+    // Writes key = "value" into config/plugin.fpp-brightness the way the
+    // plugin page's WriteSettingToFile() does: in place under an flock, other
+    // lines left as they are.
+    bool saveSetting(const std::string &key, const std::string &value)
+    {
+        std::string fname = FPP_DIR_CONFIG("/plugin.fpp-brightness");
+        bool existed = FileExists(fname);
+        int fd = open(fname.c_str(), O_RDWR | O_CREAT, 0664);
+        if (fd < 0)
+        {
+            LogErr(VB_PLUGIN, "Brightness: cannot open %s: %s\n", fname.c_str(), strerror(errno));
+            return false;
+        }
+        if (!existed)
+        {
+            // fppd runs as root; give the new file the config directory's owner
+            // so the plugin page can still write it.
+            struct stat st;
+            if (stat(FPP_DIR_CONFIG("").c_str(), &st) == 0 && fchown(fd, st.st_uid, st.st_gid) != 0)
+            {
+                LogWarn(VB_PLUGIN, "Brightness: cannot chown %s: %s\n", fname.c_str(), strerror(errno));
+            }
+        }
+        flock(fd, LOCK_EX);
+
+        std::string contents;
+        char buf[4096];
+        ssize_t n;
+        while ((n = read(fd, buf, sizeof(buf))) > 0)
+        {
+            contents.append(buf, n);
+        }
+
+        std::string line = key + " = \"" + value + "\"";
+        std::string out;
+        bool found = false;
+        std::istringstream in(contents);
+        std::string l;
+        while (std::getline(in, l))
+        {
+            size_t eq = l.find('=');
+            std::string k = eq == std::string::npos ? "" : l.substr(0, eq);
+            k.erase(std::remove_if(k.begin(), k.end(), ::isspace), k.end());
+            if (k == key)
+            {
+                if (found)
+                {
+                    continue;
+                }
+                l = line;
+                found = true;
+            }
+            out += l + "\n";
+        }
+        if (!found)
+        {
+            out += line + "\n";
+        }
+
+        bool ok = lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, 0) == 0;
+        for (size_t off = 0; ok && off < out.size();)
+        {
+            ssize_t w = write(fd, out.data() + off, out.size() - off);
+            if (w <= 0)
+            {
+                ok = false;
+            }
+            else
+            {
+                off += w;
+            }
+        }
+        if (!ok)
+        {
+            LogErr(VB_PLUGIN, "Brightness: cannot write %s: %s\n", fname.c_str(), strerror(errno));
+        }
+        flock(fd, LOCK_UN);
+        close(fd);
+        return ok;
+    }
+
     // Called with stateLock held. fppd swaps in a new output range snapshot
     // when it reloads its outputs without a restart, so a different pointer
     // means the ranges have to be worked out again.
     void calcRanges()
     {
         auto outputRanges = GetOutputRangesSnapshot();
-        if (ranges.empty() || outputRanges != rangesSource)
+        if (!rangesValid || outputRanges != rangesSource)
         {
             ranges.clear();
             std::vector<std::pair<uint32_t, uint32_t>> excludes = modelExcludes;
-
-            std::string ex = excludeRangesSetting;
-            if (ex != "")
+            excludes.insert(excludes.end(), rangeExcludes.begin(), rangeExcludes.end());
+            if (excludes.empty())
             {
-                std::vector<std::string> exranges = split(ex, ',');
-                for (auto &r : exranges)
-                {
-                    size_t idx = r.find('-');
-                    if (idx != std::string::npos)
-                    {
-                        std::string fp = r.substr(0, idx);
-                        std::string ep = r.substr(idx + 1);
-                        int st = std::atoi(fp.c_str());
-                        if (st > 0)
-                        {
-                            uint32_t start = st - 1;
-                            int end = std::atoi(ep.c_str()) - 1;
-                            if (end >= 0 && end >= start)
-                            {
-                                excludes.emplace_back(start, end);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        int start = std::atoi(r.c_str());
-                        if (start > 0)
-                        {
-                            excludes.emplace_back(start - 1, start - 1);
-                        }
-                    }
-                }
+                ranges = *outputRanges;
             }
-            if (!excludes.empty())
+            else
             {
                 std::vector<std::pair<uint32_t, uint32_t>> srcRanges;
                 for (auto &rng : *outputRanges)
@@ -536,16 +777,15 @@ public:
                     uint32_t end = rng.first + rng.second - 1;
                     srcRanges.emplace_back(rng.first, end);
                 }
+                // If this comes back empty every channel is excluded, so
+                // nothing gets dimmed.
                 for (auto &a : subtractRanges(srcRanges, excludes))
                 {
                     ranges.emplace_back(a.first, a.second - a.first + 1);
                 }
             }
-            if (ranges.empty())
-            {
-                ranges = *outputRanges;
-            }
             rangesSource = outputRanges;
+            rangesValid = true;
         }
     }
 
@@ -677,7 +917,7 @@ public:
         std::lock_guard<std::recursive_mutex> l(stateLock);
         modelExcludes = newExcludes;
         excludeInfoJson = infoJson;
-        ranges.clear();
+        rangesValid = false;
     }
 
     // Each banner is retracted with the exact text it was raised with: here
@@ -866,18 +1106,16 @@ public:
         }
     }
 
-    // Called by FPP when config/plugin.fpp-brightness changes; the base class
-    // has already updated settings[key]. calcRanges() rebuilds from
-    // BrightnessExcludeRanges whenever the cache is empty, so emptying it is the
-    // whole job - the next output frame picks the new ranges up.
+    // Called by FPP when config/plugin.fpp-brightness changes, both when the
+    // plugin page saves and after an exclude command saves; the base class
+    // has already updated settings[key]. The next output frame picks the new
+    // ranges up.
     virtual void settingChanged(const std::string &key, const std::string &value) override
     {
         if (key == "BrightnessExcludeRanges")
         {
             LogInfo(VB_PLUGIN, "Brightness: exclude ranges changed, recalculating\n");
-            std::lock_guard<std::recursive_mutex> l(stateLock);
-            excludeRangesSetting = value;
-            ranges.clear();
+            setRangeExcludes(value);
         }
         else if (key == "BrightnessExcludeModels")
         {
@@ -921,13 +1159,20 @@ public:
     uint8_t map[256];
     std::vector<Command *> myCommands;
 
+    // Held by the exclude commands across change and save.
+    std::mutex saveLock;
+
     // The output thread reads these every frame; settingChanged() comes in
     // on the main loop. stateLock guards everything below, and the
     // brightness, fade and map members above.
     std::recursive_mutex stateLock;
+    // (start, count) pairs brightness is applied to, built from the
+    // excludes; rebuilt when rangesValid is false or the outputs change.
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
+    bool rangesValid = false;
     std::shared_ptr<const std::vector<std::pair<uint32_t, uint32_t>>> rangesSource;
-    std::string excludeRangesSetting;
+    // 0-based inclusive channel pairs from Exclude Ranges or the commands.
+    std::vector<std::pair<uint32_t, uint32_t>> rangeExcludes;
     std::string excludeModelsSetting;
     std::vector<std::pair<uint32_t, uint32_t>> modelExcludes;
     std::string excludeInfoJson = "{}";
@@ -939,7 +1184,7 @@ public:
 // no epoll descriptors and no drogon client objects, so nothing outside this
 // library can still be holding a pointer into it once unregisterApis() and
 // shutdown() have returned. The routes go through registerPluginApi(), the
-// Events callback comes back in unregisterApis(), and the three commands are
+// Events callback comes back in unregisterApis(), and the six commands are
 // withdrawn and deleted in shutdown().
 FPP_PLUGIN_SUPPORTS_UNLOAD()
 
