@@ -224,6 +224,8 @@ $(document).ready(function() {onLoadGetBrightness(); loadBrightnessModels(); loa
 <div class="row"><div id="currentSliderValue" class="col-md">Current brightness: 100</div></div>
 <div class="row"><div class="col-md"><input type="range" min="0" max="200" value="100" class="slider" id="brightnessSlider" oninput="sliderAdjusted()" ></div></div>
 <div class="row"><div class="col-auto">Exclude Ranges: </div><div class="col-auto"><? PrintSettingTextSaved("BrightnessExcludeRanges", 0, 0, 128, 64, "fpp-brightness"); ?></div></div>
+<div class="row"><div class="col-md">Exclude ranges are 1-based channel numbers separated by commas, e.g. 1-512,1000. Brightness is not applied to these channels.</div></div>
+<div class="row"><div class="col-md">They can also be changed with the FPP commands "Brightness Exclude Set", "Brightness Exclude Add" and "Brightness Exclude Remove", e.g. from a playlist. Those changes are saved here, so they last through an fppd restart. Reload this page to see the current list.</div></div>
 <div class="row mt-3"><div class="col-md"><h3>Excluded Models</h3>
 Ticked models, and any model matching a name or wildcard below, are left at their sequenced levels: use this for channels that are not light levels, such as moving heads, whose pan and tilt would move if they were dimmed.
 The models are this FPP's Pixel Overlay Models (upload Models from xLights FPP Connect). Their channels are looked up when FPP starts and whenever this list changes, so the exclusions follow a model when xLights moves it, as long as Models are uploaded again after the layout changes: until then the old channels stay excluded.
